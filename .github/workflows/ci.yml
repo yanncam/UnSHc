@@ -5,6 +5,7 @@ on:
     branches:
       - master
       - "work/**"
+      - "contrib/**"
   pull_request:
   workflow_dispatch:
 
