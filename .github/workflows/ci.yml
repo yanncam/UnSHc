@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - "work/**"
+      - "contrib/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    name: Bash syntax and ShellCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes shellcheck
+
+      - name: Check Bash syntax
+        run: |
+          bash -n latest/unshc.sh
+          bash -n release/0.8/unshc-v0.8.sh
+          bash -n tests/smoke.sh
+
+      - name: ShellCheck (warnings and errors are blocking)
+        run: shellcheck --external-sources --severity=warning latest/unshc.sh tests/smoke.sh
+
+      - name: Run command-line smoke tests
+        run: bash tests/smoke.sh
+
+      - name: Verify version labels
+        run: |
+          grep -Fqx 'VERSION="0.9.0-dev"' latest/unshc.sh
+          grep -Fqx 'VERSION="0.8"' release/0.8/unshc-v0.8.sh
