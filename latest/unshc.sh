@@ -1,4 +1,8 @@
 #!/bin/bash
+# GNU getopt and text utilities must not inherit compatibility modes that
+# change option parsing or make "--" behave as an input filename.
+unset GETOPT_COMPATIBLE POSIXLY_CORRECT
+
 ###################
 # Author: Luiz Otavio Duarte a.k.a. (LOD)
 #  11/03/08 - v0.1
@@ -27,6 +31,11 @@
 # Updated: Yann CAM v0.8 - yann.cam@gmail.com | www.asafety.fr
 #  01/23/17 - v0.8
 #  -- Adjust grep for retrieve PWD_SIZE in OBJDUMP to ignore movb instruction (https://github.com/yanncam/UnSHc/issues/12)
+# Development baseline: Marcelo Trindade 0.9.0-dev - marcelost@riseup.net | www.devnux.com.br
+#  12/01/26 - v0.9.0-dev
+#  -- Modernized version with improved parsing, input validation,
+#     error handling, and safe output management.
+#  -- Original v0.8 source preserved in release/0.8/.
 ###################
 # Tested on :
 #  Ubuntu 14.04.3 LTS x86_64
@@ -41,31 +50,58 @@
 #    Linux server 3.2.0-4-686-pae #1 SMP Debian 3.2.68-1+deb7u2 i686 GNU/Linux
 #    Linux version 3.2.0-4-686-pae (debian-kernel@lists.debian.org) (gcc version 4.6.3 (Debian 4.6.3-14) ) #1 SMP Debian 3.2.68-1+deb7u2
 ###################
-VERSION="0.8"
+VERSION="0.9.0-dev"
 
-OBJDUMP=`which objdump`
-GREP=`which grep`
-CUT=`which cut`
-SHRED=`which shred`
-UNIQ=`which uniq`
-SORT=`which sort`
-GCC=`which gcc`
-WC=`which wc`
-AWK=`which awk`
-SED=`which sed`
-TR=`which tr`
-HEAD=`which head`
-TAIL=`which tail`
+OBJDUMP=$(command -v objdump 2>/dev/null)
+GREP=$(command -v grep 2>/dev/null)
+CUT=$(command -v cut 2>/dev/null)
+RM=$(command -v rm 2>/dev/null)
+UNIQ=$(command -v uniq 2>/dev/null)
+SORT=$(command -v sort 2>/dev/null)
+GCC=$(command -v gcc 2>/dev/null)
+WC=$(command -v wc 2>/dev/null)
+AWK=$(command -v awk 2>/dev/null)
+SED=$(command -v sed 2>/dev/null)
+TR=$(command -v tr 2>/dev/null)
+HEAD=$(command -v head 2>/dev/null)
+TAIL=$(command -v tail 2>/dev/null)
 
 BINARY=""
-TMPBINARY=$(mktemp /tmp/XXXXXX)
+for bootstrap_command in mktemp rm getopt; do
+        if ! command -v "$bootstrap_command" >/dev/null 2>&1; then
+                echo "[-] Error, required command not found: $bootstrap_command" >&2
+                exit 1
+        fi
+done
+TEMP_WORKDIR=$(mktemp -d -- "${TMPDIR:-/tmp}/unshc.XXXXXX") || {
+        echo "[-] Error, cannot create private temporary directory" >&2
+        exit 1
+}
+WORKDIR=$(cd -- "$TEMP_WORKDIR" && pwd -P) || {
+        "$RM" -rf -- "$TEMP_WORKDIR"
+        echo "[-] Error, cannot resolve private temporary directory" >&2
+        exit 1
+}
+TMPBINARY="$WORKDIR/unshc"
 DUMPFILE=""
 STRINGFILE=""
-CALLFILE=$(mktemp /tmp/XXXXXX)
-CALLADDRFILE=$(mktemp /tmp/XXXXXX)
-CALLSIZEFILE=$(mktemp /tmp/XXXXXX)
+CALLFILE="$WORKDIR/calls.txt"
+CALLADDRFILE="$WORKDIR/call-addresses.txt"
+CALLSIZEFILE="$WORKDIR/call-sizes.txt"
+: > "$CALLFILE"
+: > "$CALLADDRFILE"
+: > "$CALLSIZEFILE"
 
-declare -A LISTOFCALL
+# Remove only files created inside this private directory. User-supplied files
+# are never passed to cleanup.
+function clean(){
+        if [ -n "$WORKDIR" ] && [ -d "$WORKDIR" ]; then
+                "$RM" -rf -- "$WORKDIR"
+        fi
+}
+trap clean EXIT
+trap 'exit 1' HUP INT TERM
+
 
 # Variable to know the index of variables.
 # This var is to loop on each 14 arc4() call with ordered args.
@@ -73,73 +109,52 @@ j=0
 
 # Simple usage help / man
 function usage(){
-        printf "[*] Usage : $0 [OPTIONS] <file.sh.x>\n"
+        printf '[*] Usage : %s [OPTIONS] <file.sh.x>\n' "$0"
         printf "\t -h | --help                          : print this help message\n"
         printf "\t -a OFFSET | --arc4 OFFSET            : specify the arc4() offset arbitrarily (without 0x prefix)\n"
         printf "\t -d DUMPFILE | --dumpfile DUMPFILE    : provide an object dump file (objdump -D script.sh.x > DUMPFILE)\n"
         printf "\t -s STRFILE | --stringfile STRFILE    : provide a string dump file (objdump -s script.sh.x > STRFILE)\n"
         printf "\t -o OUTFILE | --outputfile OUTFILE    : indicate the output file name\n\n"
         printf "[*] e.g : \n"
-        printf "\t$0 script.sh.x\n"
-        printf "\t$0 script.sh.x -o script_decrypted.sh\n"
-        printf "\t$0 script.sh.x -a 400f9b\n"
-        printf "\t$0 script.sh.x -d /tmp/dumpfile -s /tmp/strfile\n"
-        printf "\t$0 script.sh.x -a 400f9b -d /tmp/dumpfile -s /tmp/strfile -o script_decrypted.sh\n"
+        printf '\t%s script.sh.x\n' "$0"
+        printf '\t%s script.sh.x -o script_decrypted.sh\n' "$0"
+        printf '\t%s script.sh.x -a 400f9b\n' "$0"
+        printf '\t%s script.sh.x -d /tmp/dumpfile -s /tmp/strfile\n' "$0"
+        printf '\t%s script.sh.x -a 400f9b -d /tmp/dumpfile -s /tmp/strfile -o script_decrypted.sh\n' "$0"
 }
 
-# Clean all temp file created for this script
-function clean(){
-        $SHRED -zu -n 1 $DUMPFILE $CALLFILE $CALLADDRFILE $CALLSIZEFILE $STRINGFILE $TMPBINARY ${TMPBINARY}.c >/dev/null 2>&1
-}
-
-# Clean error exit function after cleaning temp file
+# Clean error exit function. EXIT trap performs private-temp cleanup.
 function exit_error(){
-        clean
-        exit 1;
+        exit 1
 }
 
-# Check the availability of basic commands usefull for this script
+# Check every external command used by the script before processing input.
 function check_binaries() {
-        if [ ! -x ${OBJDUMP} ]; then
-                echo "[-] Error, cannot execute or find objdump binary"
-                exit_error
-        fi
-        if [ ! -x ${GREP} ]; then
-                echo "[-] Error, cannot execute or find grep binary"
-                exit_error
-        fi
-        if [ ! -x ${CUT} ]; then
-                echo "[-] Error, cannot execute or find cut binary"
-                exit_error
-        fi
-        if [ ! -x ${SHRED} ]; then
-                echo "[-] Error, cannot execute or find shred binary"
-                exit_error
-        fi
-        if [ ! -x ${UNIQ} ]; then
-                echo "[-] Error, cannot execute or find uniq binary"
-                exit_error
-        fi
-        if [ ! -x ${SORT} ]; then
-                echo "[-] Error, cannot execute or find sort binary"
-                exit_error
-        fi
-        if [ ! -x ${GCC} ]; then
-                echo "[-] Error, cannot execute or find gcc binary"
-                exit_error
-        fi
-        if [ ! -x ${WC} ]; then
-                echo "[-] Error, cannot execute or find wc binary"
-                exit_error
-        fi
+        local command_name
+        for command_name in objdump grep cut rm uniq sort gcc wc awk sed tr head tail mktemp chmod getopt mv; do
+                if ! command -v "$command_name" >/dev/null 2>&1; then
+                        echo "[-] Error, required command not found: $command_name" >&2
+                        exit_error
+                fi
+        done
 }
 
 # Create dump files of encrypted script
 function generate_dump() {
         # DUMPFILE dump to retrive arc4 address, address and size of each arc4 arguments and pwd
-        $OBJDUMP -D $BINARY > "$DUMPFILE"
+        if [ "$DUMPFILE" = "$WORKDIR/objdump.txt" ]; then
+                "$OBJDUMP" -D -- "$BINARY" > "$DUMPFILE" || {
+                        echo "[-] Error generating object dump" >&2
+                        exit_error
+                }
+        fi
         # STRINGFILE dump to retrieve pwd and arc4 argument
-        $OBJDUMP -s $BINARY > "$STRINGFILE"
+        if [ "$STRINGFILE" = "$WORKDIR/strings.txt" ]; then
+                "$OBJDUMP" -s -- "$BINARY" > "$STRINGFILE" || {
+                        echo "[-] Error generating string dump" >&2
+                        exit_error
+                }
+        fi
 }
 
 # Find out the most called function. This function is arc4() and there are 14 calls.
@@ -148,9 +163,11 @@ function generate_dump() {
 # Update 28/07/2016 : Adding multiple ARC4 offsets support (loop on each candidate)
 function extract_arc4_call_addr(){
 	TAILNUMBER=$1
-	CALLADDRS=$($GREP -Eo "call.*[0-9a-f]{6,}" $DUMPFILE | $GREP -Eo "[0-9a-f]{6,}" | $SORT | $UNIQ -c | $SORT | $GREP -Eo "(14).*[0-9a-f]{6,}" | $GREP -Eo "[0-9a-f]{6,}")
-	TAILMAX=`wc -l <<< "$CALLADDRS"`
-        CALLADDR=$(echo $CALLADDRS | $SED "s/ /\n/g" | $TAIL -n $TAILNUMBER | $HEAD -n 1)
+	# Extract only the direct call target. Symbol annotations may contain other hex values.
+	# shellcheck disable=SC2016
+	CALLADDRS=$("$GREP" -iEo "(^|[[:space:]])call[q]?[[:space:]]+\\*?(0[xX])?[[:xdigit:]]{6,}" -- "$DUMPFILE" | "$GREP" -Eo "[[:xdigit:]]{6,}" | tr "[:upper:]" "[:lower:]" | "$SORT" | "$UNIQ" -c | "$AWK" '$1 == 14 { print $2 }' | LC_ALL=C "$SORT")
+	TAILMAX=$(wc -l <<< "$CALLADDRS")
+        CALLADDR=$(printf '%s\n' "$CALLADDRS" | "$TAIL" -n "$TAILNUMBER" | "$HEAD" -n 1)
         if [[ -z "$CALLADDR" || $TAILNUMBER -gt $TAILMAX ]]; then
            echo "[-] Unable to define arc4() call address..."
            exit_error
@@ -160,38 +177,74 @@ function extract_arc4_call_addr(){
 
 # Extract each args values of arc4 calls
 function extract_variables_from_binary(){
+        # A failed candidate may have populated some variables before returning.
+        # Every new candidate must restart the ordered 14-argument mapping.
+        j=0
         echo "[*] Extracting each args address and size for the 14 arc4() calls with address [0x$CALLADDR]..."
+        : > "$CALLADDRFILE"
+        : > "$CALLSIZEFILE"
         # Initialize the number of line before CALLADDR to looking for addresses of args
         i=2
-        # Retrieve ordered list of address var and put it to $CALLADDRFILE
-        while [[ $($WC -l < $CALLADDRFILE) -ne 14 ]]; do
-                $GREP -B $i "call.*$CALLADDR" $DUMPFILE | $GREP -v "$CALLADDR" | $GREP -Eo "(0x[0-9a-f]{6,})" > $CALLADDRFILE
-                i=$(($i + 1))
+        # Match the complete call target, not a longer address sharing its prefix.
+        CALL_PATTERN="(^|[[:space:]])call[q]?[[:space:]]+\\*?(0[xX])?${CALLADDR}([^[:xdigit:]]|$)"
+        # Retrieve ordered list of address var and put it to "$CALLADDRFILE"
+        while [[ $($WC -l < "$CALLADDRFILE") -lt 14 ]]; do
+                "$GREP" -iB "$i" -E "$CALL_PATTERN" -- "$DUMPFILE" | "$GREP" -ivE "$CALL_PATTERN" | "$GREP" -Eio "(0x[[:xdigit:]]{6,})" | tr "[:upper:]" "[:lower:]" > "$CALLADDRFILE"
+                if [[ $($WC -l < "$CALLADDRFILE") -gt 14 ]]; then
+                        echo "[-] Ambiguous ARC4 argument addresses: more than 14 candidates." >&2
+                        return 1
+                fi
+                i=$((i + 1))
                 if [ $i -eq 10 ]; then
                         echo "[-] Unable to extract addresses of 14 arc4 args with ARC4 address call [0x$CALLADDR]..."
-                        return;
+                        return 1
                 fi
         done
 
         # Initialize the number of line before CALLADDR to looking for sizes of args
         i=3
-        # Retrieve ordered list of size var and append it to $CALLSIZEFILE
-        while [[ $($WC -l < $CALLSIZEFILE) -ne 14 ]]; do
-                $GREP -B $i "call.*$CALLADDR" $DUMPFILE | $GREP -v "$CALLADDR" | $GREP -Eo "(0x[0-9a-f]+,)" | $GREP -Eo "(0x[0-9a-f]+)" | $GREP -Ev "0x[0-9a-f]{6,}" > $CALLSIZEFILE
-                i=$(($i + 1))
+        # Retrieve ordered list of size var and append it to "$CALLSIZEFILE"
+        while [[ $($WC -l < "$CALLSIZEFILE") -lt 14 ]]; do
+                # AT&T syntax places immediates before a comma; Intel syntax
+                # commonly places them at the end of the instruction line.
+                "$GREP" -iB "$i" -E "$CALL_PATTERN" -- "$DUMPFILE" | "$GREP" -ivE "$CALL_PATTERN" | "$GREP" -Eio "0[xX][[:xdigit:]]+([,]|$)" | "$GREP" -Eio "0[xX][[:xdigit:]]+" | "$GREP" -Eiv "0[xX][[:xdigit:]]{6,}" | tr "[:upper:]" "[:lower:]" > "$CALLSIZEFILE"
+                if [[ $($WC -l < "$CALLSIZEFILE") -gt 14 ]]; then
+                        echo "[-] Ambiguous ARC4 argument sizes: more than 14 candidates." >&2
+                        return 1
+                fi
+                i=$((i + 1))
                 if [ $i -eq 10 ]; then
                         echo "[-] Unable to extract sizes of 14 arc4 args with ARC4 address call [0x$CALLADDR]..."
-                        return;
+                        return 1
                 fi
         done
 
-        # For each full address in $CALLADDRFILE and corresponding size in $CALLSIZEFILE
-        IFS=$'\n' read -d '' -r -a LISTOFADDR < $CALLADDRFILE
-        IFS=$'\n' read -d '' -r -a LISTOFSIZE < $CALLSIZEFILE
+        # For each full address in the two extracted lists.
+        mapfile -t LISTOFADDR < "$CALLADDRFILE"
+        mapfile -t LISTOFSIZE < "$CALLSIZEFILE"
+        if [ "${#LISTOFADDR[@]}" -ne 14 ] || [ "${#LISTOFSIZE[@]}" -ne 14 ]; then
+                echo "[-] Incomplete ARC4 argument extraction (addresses: ${#LISTOFADDR[@]}, sizes: ${#LISTOFSIZE[@]})." >&2
+                return 1
+        fi
         for (( x = 0; x < ${#LISTOFADDR[*]}; x = x+1 ))
         do
-                i=${LISTOFADDR[$x]}
-                NBYTES=${LISTOFSIZE[$x]}
+                i=${LISTOFADDR[$x],,}
+                NBYTES=${LISTOFSIZE[$x],,}
+                if [[ ! "$i" =~ ^0x[[:xdigit:]]{6,}$ || ! "$NBYTES" =~ ^0x[[:xdigit:]]+$ ]]; then
+                        echo "[-] Invalid address or size in ARC4 argument list." >&2
+                        return 1
+                fi
+                # Bound the hexadecimal representation before Bash arithmetic.
+                # This prevents oversized values from wrapping around intmax_t.
+                if [ "${#NBYTES}" -gt 18 ]; then
+                        echo "[-] ARC4 argument size representation is too large." >&2
+                        return 1
+                fi
+                NBYTES_VALUE=$((NBYTES))
+                if [ "$NBYTES_VALUE" -lt 1 ] || [ "$NBYTES_VALUE" -gt 1048576 ]; then
+                        echo "[-] ARC4 argument size is outside the supported range." >&2
+                        return 1
+                fi
         echo -e "\t[$x] Working with var address at offset [$i] ($NBYTES bytes)"
         # Some diferences in assembly.
         # We can have:
@@ -225,34 +278,41 @@ function extract_variables_from_binary(){
         #
 
         # Key is the address with the variable content.
-        KEY=$(echo $i | $CUT -d 'x' -f 2)
+        KEY=$(printf '%s\n' "$i" | "$CUT" -d 'x' -f 2)
 
         # A 2 bytes variable (NBYTES > 0) can be found like this: (in STRINGFILE)
         # ---------------X
         # X---------------
         #
         # So we need 2 lines from STRINGFILE to make it all correct. So:
-        NLINES=$(( ($NBYTES / 16) +2 ))
+        NLINES=$((NBYTES / 16 + 2))
 
         # All line in STRINGFILE starts from 0 to f. So LASTBIT tells me the index in the line to start recording.
-        let LASTBYTE="0x${KEY:$((${#KEY}-1))}"
+        LASTBYTE=$((16#${KEY: -1}))
 
         # Grep all lines needed from STRINGFILE, merge lines.
-        STRING=$( $GREP -A $(($NLINES-1)) -E "^ ${KEY:0:$((${#KEY}-1))}0 " $STRINGFILE | $AWK '{ print $2$3$4$5}' | $TR '\n' 'T' | $SED -e "s:T::g")
+        # shellcheck disable=SC2016
+        STRING=$( $GREP -A $((NLINES - 1)) -E "^ ${KEY:0:$((${#KEY}-1))}0 " -- "$STRINGFILE" | $AWK '{ print $2$3$4$5}' | $TR '\n' 'T' | $SED -e "s:T::g")
 
         # Change string to begin in the line index.
-        STRING=${STRING:$((2*$LASTBYTE))}
+	STRING=${STRING:$((2 * LASTBYTE))}
         # Cut the string to the number off bytes of the variable.
-        STRING=${STRING:0:$(($NBYTES * 2))}
+        STRING=${STRING:0:$((NBYTES_VALUE * 2))}
+        if [[ ! "$STRING" =~ ^[[:xdigit:]]+$ ]] || [ "${#STRING}" -ne "$((NBYTES_VALUE * 2))" ]; then
+                echo "[-] Extracted ARC4 argument data is incomplete or malformed." >&2
+                return 1
+        fi
 
+        # We need to convert to a \x??\x?? structure so:
         # We need to convert to a \x??\x?? structure so:
         FINALSTRING=""
         for ((i = 0; i < $((${#STRING} /2 )); i++)); do
-                        FINALSTRING="${FINALSTRING}\x${STRING:$(($i * 2)):2}"
+                        FINALSTRING="${FINALSTRING}\x${STRING:$((i * 2)):2}"
         done
 
         define_variable
    done
+   return 0
 }
 
 # arc4 function is called 14 times in the C code.
@@ -289,7 +349,7 @@ function define_variable() {
    13)  VAR_CHK2=$FINALSTRING
                 VAR_CHK2_Z=$NBYTES;;
    esac
-   j=$(($j + 1))
+   j=$((j + 1))
 }
 
 
@@ -306,34 +366,54 @@ function extract_password_from_binary(){
         # Initialize the number of line before CALLADDR to watch
         i=5
         while [[ ( -z "$KEY_ADDR" ) || ( -z "$KEY_SIZE" ) ]]; do
-                $GREP -B $i -m 1 "call.*$CALLADDR" $DUMPFILE | $GREP -v $CALLADDR > $CALLFILE
+                "$GREP" -iB "$i" -m 1 -E "$CALL_PATTERN" -- "$DUMPFILE" | "$GREP" -ivE "$CALL_PATTERN" > "$CALLFILE"
                 #cat $CALLFILE
                 # Adjust these two next line to grep right addr & size value (depending on your architecture)
-                KEY_ADDR=$($GREP -B 3 -m 1 "call" $CALLFILE | $GREP mov | $GREP -oE "0x[0-9a-z]{6,}+" | $HEAD -n 1)
-                KEY_SIZE=$($GREP -B 3 -m 1 "call" $CALLFILE | $GREP mov | $GREP -v $KEY_ADDR | $GREP -v movb | $GREP -oE "0x[0-9a-z]+" | $HEAD -n 1)
-                i=$(($i + 1))
+                KEY_ADDR=$("$GREP" -iB 3 -m 1 -E '(^|[[:space:]])call[q]?[[:space:]]' "$CALLFILE" | "$GREP" -i mov | "$GREP" -oEi "0[xX][[:xdigit:]]{6,}" | "$HEAD" -n 1)
+                KEY_SIZE=$("$GREP" -iB 3 -m 1 -E '(^|[[:space:]])call[q]?[[:space:]]' "$CALLFILE" | "$GREP" -i mov | "$GREP" -iv "$KEY_ADDR" | "$GREP" -iv movb | "$GREP" -oEi "0[xX][[:xdigit:]]+" | "$HEAD" -n 1)
+                i=$((i + 1))
                 if [ $i -eq 10 ]; then
                         echo "[-] Error, function call previous first call of arc4() hasn't been identified..."
                         exit_error
                 fi
         done
-        echo -e "\t[+] PWD address found : [$KEY_ADDR]"
+        # Normalize hexadecimal operands before matching offsets in the objdump string dump.
+        KEY_ADDR=${KEY_ADDR,,}
+        KEY_SIZE=${KEY_SIZE,,}
         echo -e "\t[+] PWD size found : [$KEY_SIZE]"
+        if [[ ! "$KEY_ADDR" =~ ^0x[[:xdigit:]]{6,}$ || ! "$KEY_SIZE" =~ ^0x[[:xdigit:]]+$ ]]; then
+                echo "[-] Extracted password address or size is invalid." >&2
+                exit_error
+        fi
+        # Bound the hexadecimal representation before Bash arithmetic.
+        if [ "${#KEY_SIZE}" -gt 18 ]; then
+                echo "[-] Extracted password size representation is too large." >&2
+                exit_error
+        fi
+        KEY_SIZE_VALUE=$((KEY_SIZE))
+        if [ "$KEY_SIZE_VALUE" -lt 1 ] || [ "$KEY_SIZE_VALUE" -gt 1048576 ]; then
+                echo "[-] Extracted password size is outside the supported range." >&2
+                exit_error
+        fi
 
-        # Defining the address without 0x.
-        KEY=$(echo $KEY_ADDR | $CUT -d 'x' -f 2)
+        KEY=$(echo "$KEY_ADDR" | "$CUT" -d "x" -f 2)
         # Like the other NLINES
-        NLINES=$(( ($KEY_SIZE / 16) +2 ))
+        NLINES=$((KEY_SIZE / 16 + 2))
         # Like the other LASTBYTE
         LASTBYTE="0x${KEY:$((${#KEY}-1))}"
         # Extract PWD from STRINGFILE
-        STRING=$( $GREP -A $(($NLINES-1)) -E "^ ${KEY:0:$((${#KEY}-1))}0 " $STRINGFILE | $AWK '{ print $2$3$4$5}' | $TR '\n' 'T' | $SED -e "s:T::g")
-        STRING=${STRING:$((2*$LASTBYTE))}
-        STRING=${STRING:0:$(($KEY_SIZE * 2))}
+        # shellcheck disable=SC2016
+        STRING=$( $GREP -A $((NLINES - 1)) -E "^ ${KEY:0:$((${#KEY}-1))}0 " -- "$STRINGFILE" | $AWK '{ print $2$3$4$5}' | $TR '\n' 'T' | $SED -e "s:T::g")
+        STRING=${STRING:$((2 * LASTBYTE))}
+        STRING=${STRING:0:$((KEY_SIZE_VALUE * 2))}
+        if [[ ! "$STRING" =~ ^[[:xdigit:]]+$ ]] || [ "${#STRING}" -ne "$((KEY_SIZE_VALUE * 2))" ]; then
+                echo "[-] Extracted password data is incomplete or malformed." >&2
+                exit_error
+        fi
         # Encode / rewrite PWD in the \x??\x?? format
         FINALSTRING=""
         for ((i=0;i<$((${#STRING} /2 ));i++)); do
-                FINALSTRING="${FINALSTRING}\x${STRING:$(($i * 2)):2}"
+                FINALSTRING="${FINALSTRING}\x${STRING:$((i * 2)):2}"
         done
         VAR_PSWD=$FINALSTRING
 }
@@ -341,7 +421,7 @@ function extract_password_from_binary(){
 # This function append a generic engine for decrypt from shc project. With out own new variables extracted.
 # Rather than execute the source code decrypted, it's printed in stdout.
 function generic_file(){
-cat > ${TMPBINARY}.c << EOF
+cat > "${TMPBINARY}.c" << EOF
 #define msg1_z $VAR_MSG1_Z
 #define date_z $VAR_DATE_Z
 #define shll_z $VAR_SHLL_Z
@@ -374,19 +454,14 @@ static char tst2 [] = "$VAR_TST2";
 static char chk2 [] = "$VAR_CHK2";
 static char pswd [] = "$VAR_PSWD";
 
-#define      hide_z     4096
 
 /* rtc.c */
 
 #include <sys/stat.h>
 #include <sys/types.h>
 
-#include <errno.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include <unistd.h>
 
 /* 'Alleged RC4' */
 
@@ -417,6 +492,8 @@ void key(void * str, int len)
                         stte[indx] = stte[kndx];
                         stte[kndx] = tmp;
                 } while (++indx);
+                if (len <= 256)
+                        break;
                 ptr += 256;
                 len -= 256;
         }
@@ -468,48 +545,10 @@ int key_with_file(char * file)
         return 0;
 }
 
-void rmarg(char ** argv, char * arg)
+
+
+int xsh(void)
 {
-        for (; argv && *argv && *argv != arg; argv++);
-        for (; argv && *argv; argv++)
-                *argv = argv[1];
-}
-
-// Update 18/11/2015 : Update "mask" casting from "unsigned" to "unsigned long".
-int chkenv(int argc)
-{
-        char buff[512];
-        unsigned mask, m;
-        int l, a, c;
-        char * string;
-        extern char ** environ;
-
-        mask  = (unsigned long)chkenv;
-        mask ^= (unsigned)getpid() * ~mask;
-        sprintf(buff, "x%x", mask);
-        string = getenv(buff);
-        l = strlen(buff);
-        if (!string) {
-                /* 1st */
-                sprintf(&buff[l], "=%u %d", mask, argc);
-                putenv(strdup(buff));
-                return 0;
-        }
-        c = sscanf(string, "%u %d%c", &m, &a, buff);
-        if (c == 2 && m == mask) {
-                /* 3rd */
-                rmarg(environ, &string[-l - 1]);
-                return 1 + (argc - a);
-        }
-        return -1;
-}
-
-char * xsh(int argc, char ** argv)
-{
-        char * scrpt;
-        int ret, i, j;
-        char ** varg;
-
         stte_0();
         key(pswd, pswd_z);
         arc4(msg1, msg1_z);
@@ -523,68 +562,41 @@ char * xsh(int argc, char ** argv)
         arc4(tst1, tst1_z);
         key(tst1, tst1_z);
         arc4(chk1, chk1_z);
-        if ((chk1_z != tst1_z) || memcmp(tst1, chk1, tst1_z))
-                return tst1;
-        ret = chkenv(argc);
-        arc4(msg2, msg2_z);
-        if (ret < 0)
-                return msg2;
-        varg = (char **)calloc(argc + 10, sizeof(char *));
-        if (!varg)
-                return 0;
-        if (ret) {
-                arc4(rlax, rlax_z);
-                if (!rlax[0] && key_with_file(shll))
-                        return shll;
-                arc4(opts, opts_z);
-                arc4(text, text_z);
-                printf("%s",text);
-                return 0;
-                /*arc4(tst2, tst2_z);
-                key(tst2, tst2_z);
-                arc4(chk2, chk2_z);
-                if ((chk2_z != tst2_z) || memcmp(tst2, chk2, tst2_z))
-                        return tst2;
-                if (text_z < hide_z) {
-                        scrpt = malloc(hide_z);
-                        if (!scrpt)
-                                return 0;
-                        memset(scrpt, (int) ' ', hide_z);
-                        memcpy(&scrpt[hide_z - text_z], text, text_z);
-                } else {
-                        scrpt = text;
-                }*/
-        } else {
-                if (*xecc) {
-                        scrpt = malloc(512);
-                        if (!scrpt)
-                                return 0;
-                        sprintf(scrpt, xecc, argv[0]);
-                } else {
-                        scrpt = argv[0];
-                }
+        if ((chk1_z != tst1_z) || memcmp(tst1, chk1, tst1_z)) {
+                fprintf(stderr, "Decryption integrity check failed.\\n");
+                return 1;
         }
-        j = 0;
-        varg[j++] = argv[0];            /* My own name at execution */
-        if (ret && *opts)
-                varg[j++] = opts;       /* Options on 1st line of code */
-        if (*inlo)
-                varg[j++] = inlo;       /* Option introducing inline code */
-        varg[j++] = scrpt;              /* The script itself */
-        if (*lsto)
-                varg[j++] = lsto;       /* Option meaning last option */
-        i = (ret > 1) ? ret : 0;        /* Args numbering correction */
-        while (i < argc)
-                varg[j++] = argv[i++];  /* Main run-time arguments */
-        varg[j] = 0;                    /* NULL terminated array */
-        execvp(shll, varg);
-        return shll;
+
+        arc4(msg2, msg2_z);
+        arc4(rlax, rlax_z);
+        if (!rlax[0] && key_with_file(shll)) {
+                fprintf(stderr, "Required file invariant check failed.\\n");
+                return 1;
+        }
+        arc4(opts, opts_z);
+        arc4(text, text_z);
+        arc4(tst2, tst2_z);
+        key(tst2, tst2_z);
+        arc4(chk2, chk2_z);
+        if ((chk2_z != tst2_z) || memcmp(tst2, chk2, tst2_z)) {
+                fprintf(stderr, "Decrypted source integrity check failed.\\n");
+                return 1;
+        }
+        if (text_z < 1 || text[text_z - 1] != '\\0') {
+                fprintf(stderr, "Decrypted source is missing its NUL terminator.\\n");
+                return 1;
+        }
+        if (fwrite(text, 1, (size_t)(text_z - 1), stdout) != (size_t)(text_z - 1) ||
+                ferror(stdout)) {
+                fprintf(stderr, "Unable to write recovered source.\\n");
+                return 1;
+        }
+        return 0;
 }
 
-int main(int argc, char ** argv)
+int main(void)
 {
-        argv[1] = xsh(argc, argv);
-        return 1;
+        return xsh();
 }
 EOF
 }
@@ -615,13 +627,8 @@ if [ $# -lt 1 ]; then
         exit 0
 fi
 
-# Check the availability of each command needed in this script.
-check_binaries
-
-OPTS=$( getopt -o h,a:,d:,s:,o: -l help,arc4:,dumpfile:,stringfile:,outputfile: -- "$@" )
-if [ $? != 0 ]; then
-        exit_error;
-fi
+OPTS=$(getopt -o "ha:d:s:o:" -l help,arc4:,dumpfile:,stringfile:,outputfile: -- "$@") || exit_error
+eval set -- "$OPTS"
 
 while [ "$#" -gt 0 ] ; do
         case "$1" in
@@ -630,52 +637,97 @@ while [ "$#" -gt 0 ] ; do
                         clean;
                         exit 0;;
                 -a|--arc4)
+                        if [ -z "$2" ]; then
+                                echo "[-] Empty value for option: [$1]" >&2
+                                exit_error
+                        fi
                         echo "[+] ARC4() offset function call address specified [0x$2]";
                         CALLADDR=$2;
                         shift 2;;
                 -d|--dumpfile)
+                        if [ -z "$2" ]; then
+                                echo "[-] Empty value for option: [$1]" >&2
+                                exit_error
+                        fi
                         echo "[+] Object dump file specified [$2]";
                         DUMPFILE=$2;
                         shift 2;;
                 -s|--stringfile)
+                        if [ -z "$2" ]; then
+                                echo "[-] Empty value for option: [$1]" >&2
+                                exit_error
+                        fi
                         echo "[+] String dump file specified [$2]";
                         STRINGFILE=$2;
                         shift 2;;
                 -o|--outputfile)
+                        if [ -z "$2" ]; then
+                                echo "[-] Empty value for option: [$1]" >&2
+                                exit_error
+                        fi
                         echo "[+] Output file name specified [$2]";
                         OUTPUTFILE=$2;
                         shift 2;;
+                --)
+                        shift
+                        if [ -n "$BINARY" ] && [ "$#" -gt 0 ]; then
+                                echo "[-] Unexpected extra argument: [$1]" >&2
+                                exit_error
+                        fi
+                        if [ "$#" -gt 1 ]; then
+                                echo "[-] Unexpected extra argument: [$2]" >&2
+                                exit_error
+                        fi
+                        if [ "$#" -eq 1 ]; then
+                                BINARY=$1
+                                echo "[*] Input file name to decrypt [$BINARY]"
+                                shift
+                        fi
+                        break;;
                 -*)
                         echo "[-] Unknown option: [$1]" >&2;
                         exit_error;;
-                --)
-                        shift;
-                        break;;
                 *)
+                        if [ -n "$BINARY" ]; then
+                                echo "[-] Unexpected extra argument: [$1]" >&2
+                                exit_error
+                        fi
                         echo "[*] Input file name to decrypt [$1]";
                         BINARY=$1
                         shift 1;;
         esac
 done
 
-if [ ! -e $BINARY ]; then
-        echo "[-] Error, File [$BINARY] not found."
+# The help and argument parser paths should work without the processing toolchain.
+check_binaries
+
+if [ -n "$CALLADDR" ] && { [[ ! "$CALLADDR" =~ ^[[:xdigit:]]+$ ]] || [ "${#CALLADDR}" -gt 16 ]; }; then
+        echo "[-] Invalid ARC4 offset. Use up to 16 hexadecimal digits without the 0x prefix." >&2
+        exit_error
+fi
+# GNU objdump emits lowercase hexadecimal addresses; normalize user input.
+if [ -n "$CALLADDR" ]; then
+        CALLADDR=${CALLADDR,,}
+fi
+
+if [ -z "$BINARY" ] || [ ! -f "$BINARY" ] || [ ! -r "$BINARY" ]; then
+        echo "[-] Error, input file is missing, not regular, or unreadable: [$BINARY]" >&2
         exit_error
 fi
 if [ -z "$DUMPFILE" ]; then
-         DUMPFILE=$(mktemp /tmp/XXXXXX)
+        DUMPFILE="$WORKDIR/objdump.txt"
 else
-        if [ ! -e $DUMPFILE ]; then
-                echo "[-] Object dump file [$DUMPFILE] not found."
-                exit_error;
+        if [ ! -f "$DUMPFILE" ] || [ ! -r "$DUMPFILE" ]; then
+                echo "[-] Object dump file is missing or unreadable: [$DUMPFILE]" >&2
+                exit_error
         fi
 fi
 if [ -z "$STRINGFILE" ]; then
-         STRINGFILE=$(mktemp /tmp/XXXXXX)
+        STRINGFILE="$WORKDIR/strings.txt"
 else
-        if [ ! -e $STRINGFILE ]; then
-                echo "[-] String dump file [$STRINGFILE] not found."
-                exit_error;
+        if [ ! -f "$STRINGFILE" ] || [ ! -r "$STRINGFILE" ]; then
+                echo "[-] String dump file is missing or unreadable: [$STRINGFILE]" >&2
+                exit_error
         fi
 fi
 
@@ -686,15 +738,20 @@ generate_dump
 # Then retrieve the data used in each CALLADDR call
 c=1
 if [ -z "$CALLADDR" ]; then
-	# Case when ARC4 offset is unknown and there are multiple candidate
-        while [[ $($WC -l < $CALLSIZEFILE) -ne 14 ]]; do
+	# Try candidates until the complete extraction succeeds. A failed candidate
+	# may still leave 14 temporary size entries behind.
+        FOUND_ARC4=0
+        while [ "$FOUND_ARC4" -ne 1 ]; do
 		extract_arc4_call_addr "$c"
-                extract_variables_from_binary
-		c=$(($c + 1))
+                if extract_variables_from_binary; then
+                        FOUND_ARC4=1
+                else
+                        c=$((c + 1))
+                fi
         done
 else
 	# Case when the ARC4 address is already defined and passed throught args
-	extract_variables_from_binary
+	extract_variables_from_binary || exit_error
 fi
 
 # Retrieve PWD from function call just before the first CALLADDR call
@@ -704,19 +761,45 @@ extract_password_from_binary
 generic_file
 
 # Compile C source code to decrypt *.sh.x file
-$GCC -o $TMPBINARY ${TMPBINARY}.c >/dev/null 2>&1
+if ! "$GCC" -Wall -Wextra -Wformat=2 -Werror -o "$TMPBINARY" "${TMPBINARY}.c" 2>"$WORKDIR/gcc.log"; then
+        echo "[-] Error compiling the temporary C source:" >&2
+        "$SED" -n '1,120p' "$WORKDIR/gcc.log" >&2
+        exit_error
+fi
+if [ -s "$WORKDIR/gcc.log" ]; then
+        echo "[!] C compiler diagnostics:" >&2
+        "$SED" -n '1,120p' "$WORKDIR/gcc.log" >&2
+fi
 
 echo "[*] Executing [$TMPBINARY] to decrypt [${BINARY}]"
 
-chmod +x $TMPBINARY
+chmod +x "$TMPBINARY" || exit_error
 if [ -z "$OUTPUTFILE" ]; then
-        echo "[*] Retrieving initial source code in [${BINARY%.sh.x}.sh]"
-        $TMPBINARY > ${BINARY%.sh.x}.sh
-else
-        echo "[*] Retrieving initial source code in [$OUTPUTFILE]"
-        $TMPBINARY > $OUTPUTFILE
+        OUTPUTFILE="${BINARY%.sh.x}.sh"
 fi
+if [ -e "$OUTPUTFILE" ] || [ -L "$OUTPUTFILE" ]; then
+        echo "[-] Refusing to overwrite existing output file: [$OUTPUTFILE]" >&2
+        exit_error
+fi
+TEMP_OUTPUT=$(mktemp -- "${OUTPUTFILE}.tmp.XXXXXX") || {
+        echo "[-] Error creating temporary output file beside [$OUTPUTFILE]" >&2
+        exit_error
+}
+if ! "$TMPBINARY" > "$TEMP_OUTPUT"; then
+        "$RM" -f -- "$TEMP_OUTPUT"
+        echo "[-] Decryption failed while writing output: [$OUTPUTFILE]" >&2
+        exit_error
+fi
+if ! mv -n -- "$TEMP_OUTPUT" "$OUTPUTFILE" || [ -e "$TEMP_OUTPUT" ]; then
+        "$RM" -f -- "$TEMP_OUTPUT"
+        echo "[-] Unable to install output without overwriting an existing path: [$OUTPUTFILE]" >&2
+        exit_error
+fi
+"$RM" -f -- "$TEMP_OUTPUT" || {
+        echo "[-] Output was created, but temporary output cleanup failed." >&2
+        exit_error
+}
 
+echo "[*] Retrieving initial source code in [$OUTPUTFILE]"
 echo "[*] All done!"
-clean
 exit 0
